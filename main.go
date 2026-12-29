@@ -31,15 +31,26 @@ import (
 )
 
 const (
-	defaultConcurrency = 200
-	defaultTimeout     = 8 * time.Second
-	baselineTimeout    = 5 * time.Second
-	defaultTargets     = "https://cp.cloudflare.com/generate_204,https://clients3.google.com/generate_204"
-	maxInputLine       = 1 << 20
-	maxResponseBody    = 4096
-	maxHeaderBytes     = 64 << 10
-	unlimitedRead      = int64(1 << 62)
-	userAgent          = "proxy-checker/1.0"
+	defaultConcurrency   = 200
+	defaultTimeout       = 8 * time.Second
+	baselineTimeout      = 5 * time.Second
+	defaultTargets       = "https://cp.cloudflare.com/generate_204,https://clients3.google.com/generate_204"
+	defaultExitIPTargets = "https://api64.ipify.org,https://icanhazip.com"
+	defaultGeoEndpoint   = "https://ipwho.is"
+	geoLookupTimeout     = 5 * time.Second
+	geoMaxConcurrency    = 16
+	maxInputLine         = 1 << 20
+	maxResponseBody      = 4096
+	maxGeoBody           = 64 << 10
+	maxHeaderBytes       = 64 << 10
+	unlimitedRead        = int64(1 << 62)
+	userAgent            = "proxy-checker/1.0"
+)
+
+// Overridable in tests.
+var (
+	exitIPTargetSpec = defaultExitIPTargets
+	geoEndpoint      = defaultGeoEndpoint
 )
 
 var errHeadersTooLarge = errors.New("response headers exceed 64 KiB")
@@ -112,20 +123,28 @@ type options struct {
 	baseline    bool
 	dedupe      bool
 	progress    bool
+	geo         bool
 }
 
 type Result struct {
-	Line      int    `json:"line"`
-	Proxy     string `json:"proxy,omitempty"`
-	Scheme    string `json:"scheme,omitempty"`
-	Host      string `json:"host,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Alive     bool   `json:"alive"`
-	Condition string `json:"condition"`
-	LatencyMS int64  `json:"latency_ms"`
-	ExitIP    string `json:"exit_ip,omitempty"`
-	Target    string `json:"target,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Line        int    `json:"line"`
+	Proxy       string `json:"proxy,omitempty"`
+	Scheme      string `json:"scheme,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Port        int    `json:"port,omitempty"`
+	Alive       bool   `json:"alive"`
+	Condition   string `json:"condition"`
+	LatencyMS   int64  `json:"latency_ms"`
+	ExitIP      string `json:"exit_ip,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	City        string `json:"city,omitempty"`
+	ASN         int    `json:"asn,omitempty"`
+	Org         string `json:"org,omitempty"`
+	IPType      string `json:"ip_type,omitempty"`
+	GeoError    string `json:"geo_error,omitempty"`
 }
 
 type checkError struct {
@@ -230,6 +249,22 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 130
 	}
 
+	var geo *geoClient
+	var exitTargets []*target
+	if opts.geo {
+		var err error
+		exitTargets, err = parseTargets(exitIPTargetSpec)
+		if err != nil {
+			fmt.Fprintf(stderr, "proxy-checker: invalid exit IP targets: %v\n", err)
+			return 1
+		}
+		geoTimeout := geoLookupTimeout
+		if opts.timeout < geoTimeout {
+			geoTimeout = opts.timeout
+		}
+		geo = newGeoClient(geoEndpoint, geoTimeout, opts.insecure)
+	}
+
 	writer := newOutputWriter(opts.format, out)
 	checkOpts := checkOptions{targets: activeTargets, insecure: opts.insecure, timeout: opts.timeout}
 	results := make(chan Result, opts.concurrency*2)
@@ -252,6 +287,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				}
 				r := checkProxy(workCtx, j.p, checkOpts)
 				r.Line = j.line
+				if r.Alive && geo != nil {
+					enrichResult(workCtx, j.p, &r, exitTargets, checkOpts, geo)
+				}
 				results <- r
 			}
 		}()
@@ -322,7 +360,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	elapsed := time.Since(start)
-	printSummary(stderr, &st, prod, elapsed, directIPs, opts.baseline, baselineHealthy > 0, ctx.Err() != nil)
+	printSummary(stderr, &st, prod, elapsed, directIPs, opts.baseline, baselineHealthy > 0, ctx.Err() != nil, geo)
 
 	if ctx.Err() != nil {
 		return 130
@@ -349,10 +387,11 @@ func parseFlags(args []string, stderr io.Writer) (options, int) {
 	fs.IntVar(&opts.concurrency, "concurrency", defaultConcurrency, "maximum concurrent proxy checks")
 	fs.DurationVar(&opts.timeout, "timeout", defaultTimeout, "overall timeout per proxy")
 	fs.StringVar(&targetSpec, "targets", defaultTargets, "comma-separated http/https validation URLs (HTTP 204, or HTTP 200 returning client IP)")
-	fs.BoolVar(&opts.insecure, "insecure-tls", false, "skip TLS certificate verification for proxies and targets")
+	fs.BoolVar(&opts.insecure, "insecure-tls", false, "skip TLS certificate verification for proxies, targets, and geo lookups")
 	fs.BoolVar(&opts.baseline, "baseline", true, "probe targets directly first and skip unreachable ones")
 	fs.BoolVar(&opts.dedupe, "dedupe", true, "skip duplicate proxy entries")
 	fs.BoolVar(&opts.progress, "progress", false, "show live progress on stderr")
+	fs.BoolVar(&opts.geo, "geo", false, "look up exit IP country, ASN, and ASN-based IP type (ipwho.is; up to 1000/day)")
 
 	fs.Usage = func() { usage(stderr, fs) }
 	if err := fs.Parse(args); err != nil {
@@ -417,9 +456,16 @@ CONNECT/SOCKS tunnel: an HTTP 204 from the default generate_204 endpoints,
 or an HTTP 200 returning a valid client IP from a custom -targets endpoint.
 HTTPS targets protect against tampering. 204 targets do not report exit_ip.
 
+With -geo, alive proxies are enriched with the exit IP's country, city, ASN,
+organization, and an ASN-based ip_type: hosting -> datacenter, isp ->
+residential (business, education, and government are also reported). The free
+ipwho.is endpoint allows up to 1000 lookups/day per client IP and receives the
+proxy exit IP. If a validation target returns 204, an extra request through the
+proxy resolves the exit IP before the lookup.
+
 Examples:
   proxy-checker -c 300 -timeout 8s proxies.txt
-  proxy-checker -format jsonl -o results.jsonl proxies.txt
+  proxy-checker -geo -format jsonl -o results.jsonl proxies.txt
   proxy-checker -format csv -o results.csv proxies.txt
 
 Flags:
@@ -1378,6 +1424,278 @@ func probeDirect(ctx context.Context, t *target, insecure bool) (string, *checkE
 	return fetchTarget(c, t)
 }
 
+type geoInfo struct {
+	Country     string
+	CountryCode string
+	City        string
+	ASN         int
+	Org         string
+	IPType      string
+}
+
+type geoResult struct {
+	info    geoInfo
+	err     string
+	limited bool
+}
+
+type geoEntry struct {
+	done chan struct{}
+	res  geoResult
+}
+
+type geoClient struct {
+	endpoint    *url.URL
+	timeout     time.Duration
+	httpClient  *http.Client
+	sem         chan struct{}
+	mu          sync.Mutex
+	entries     map[string]*geoEntry
+	unique      int
+	failures    int
+	cacheHits   int
+	rateLimited bool
+}
+
+func newGeoClient(endpoint string, timeout time.Duration, insecure bool) *geoClient {
+	base, _ := url.Parse(endpoint)
+	tr := &http.Transport{
+		Proxy: nil, // always query the geo API directly, never via a proxy env var
+		DialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		ExpectContinueTimeout: time.Second,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: insecure},
+	}
+	return &geoClient{
+		endpoint: base,
+		timeout:  timeout,
+		httpClient: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		sem:     make(chan struct{}, geoMaxConcurrency),
+		entries: make(map[string]*geoEntry),
+	}
+}
+
+func (g *geoClient) lookup(ctx context.Context, ip string) (geoInfo, error) {
+	g.mu.Lock()
+	if e, ok := g.entries[ip]; ok {
+		g.cacheHits++
+		g.mu.Unlock()
+		select {
+		case <-e.done:
+			if e.res.err != "" {
+				return geoInfo{}, errors.New(e.res.err)
+			}
+			return e.res.info, nil
+		case <-ctx.Done():
+			return geoInfo{}, errors.New("geo lookup canceled")
+		}
+	}
+	if g.rateLimited {
+		g.mu.Unlock()
+		return geoInfo{}, errors.New("geo API rate limit exceeded")
+	}
+	e := &geoEntry{done: make(chan struct{})}
+	g.entries[ip] = e
+	g.unique++
+	g.mu.Unlock()
+
+	res := g.fetch(ctx, ip)
+
+	g.mu.Lock()
+	e.res = res
+	if res.limited {
+		g.rateLimited = true
+	}
+	if res.err != "" {
+		g.failures++
+	}
+	g.mu.Unlock()
+	close(e.done)
+	if res.err != "" {
+		return geoInfo{}, errors.New(res.err)
+	}
+	return res.info, nil
+}
+
+func (g *geoClient) fetch(ctx context.Context, ip string) geoResult {
+	select {
+	case g.sem <- struct{}{}:
+		defer func() { <-g.sem }()
+	case <-ctx.Done():
+		return geoResult{err: "geo lookup canceled"}
+	}
+
+	lctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+
+	g.mu.Lock()
+	limited := g.rateLimited
+	g.mu.Unlock()
+	if limited {
+		return geoResult{err: "geo API rate limit exceeded", limited: true}
+	}
+
+	if g.endpoint == nil {
+		return geoResult{err: "invalid geo endpoint"}
+	}
+	u := *g.endpoint
+	u.Path = "/" + ip
+	q := u.Query()
+	q.Set("fields", "success,message,country,country_code,city,connection")
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(lctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return geoResult{err: "geo request: " + err.Error()}
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := g.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return geoResult{err: "geo lookup canceled"}
+		}
+		if timeoutCondition(err) == condTimeout {
+			return geoResult{err: "geo lookup timed out"}
+		}
+		return geoResult{err: "geo lookup failed: " + err.Error()}
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGeoBody+1))
+	if err != nil {
+		if timeoutCondition(err) == condTimeout {
+			return geoResult{err: "geo lookup timed out"}
+		}
+		return geoResult{err: "read geo response: " + err.Error()}
+	}
+	if len(body) > maxGeoBody {
+		return geoResult{err: "geo response is too large"}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return geoResult{err: "geo API rate limit exceeded", limited: true}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return geoResult{err: fmt.Sprintf("geo API returned %s", resp.Status)}
+	}
+
+	var payload struct {
+		Success     bool   `json:"success"`
+		Message     string `json:"message"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		City        string `json:"city"`
+		Connection  struct {
+			ASN  int    `json:"asn"`
+			Org  string `json:"org"`
+			ISP  string `json:"isp"`
+			Type string `json:"type"`
+		} `json:"connection"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return geoResult{err: "invalid geo response"}
+	}
+	if !payload.Success {
+		msg := strings.TrimSpace(payload.Message)
+		if msg == "" {
+			msg = "lookup rejected"
+		}
+		return geoResult{err: "geo lookup: " + msg}
+	}
+
+	org := strings.TrimSpace(payload.Connection.Org)
+	if org == "" {
+		org = strings.TrimSpace(payload.Connection.ISP)
+	}
+	return geoResult{info: geoInfo{
+		Country:     strings.TrimSpace(payload.Country),
+		CountryCode: strings.ToUpper(strings.TrimSpace(payload.CountryCode)),
+		City:        strings.TrimSpace(payload.City),
+		ASN:         payload.Connection.ASN,
+		Org:         org,
+		IPType:      classifyIPType(payload.Connection.Type),
+	}}
+}
+
+func (g *geoClient) stats() (unique, failures, cacheHits int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unique, g.failures, g.cacheHits
+}
+
+func classifyIPType(asnType string) string {
+	switch strings.ToLower(strings.TrimSpace(asnType)) {
+	case "hosting":
+		return "datacenter"
+	case "isp":
+		return "residential"
+	case "business", "education", "government", "mobile":
+		return strings.ToLower(strings.TrimSpace(asnType))
+	default:
+		return "unknown"
+	}
+}
+
+func enrichResult(ctx context.Context, p proxy, r *Result, exitTargets []*target, opts checkOptions, geo *geoClient) {
+	if r.ExitIP == "" {
+		ip, msg := lookupExitIP(ctx, p, exitTargets, opts)
+		if ip == "" {
+			r.GeoError = "exit IP lookup failed: " + msg
+			return
+		}
+		r.ExitIP = ip
+	}
+	info, err := geo.lookup(ctx, r.ExitIP)
+	if err != nil {
+		r.GeoError = err.Error()
+		return
+	}
+	r.Country = info.Country
+	r.CountryCode = info.CountryCode
+	r.City = info.City
+	r.ASN = info.ASN
+	r.Org = info.Org
+	r.IPType = info.IPType
+}
+
+func lookupExitIP(ctx context.Context, p proxy, targets []*target, opts checkOptions) (string, string) {
+	lctx, cancel := context.WithTimeout(ctx, opts.timeout)
+	defer cancel()
+	last := "no exit IP target succeeded"
+	for _, t := range targets {
+		if ctx.Err() != nil {
+			return "", "check canceled"
+		}
+		ip, ce := checkViaTarget(lctx, p, t, opts.insecure)
+		if ce == nil {
+			if ip != "" {
+				return ip, ""
+			}
+			last = "exit IP target returned no IP"
+		} else {
+			last = ce.message
+		}
+		if lctx.Err() != nil {
+			break
+		}
+	}
+	return "", last
+}
+
 type outputWriter struct {
 	format string
 	bw     *bufio.Writer
@@ -1394,6 +1712,7 @@ func newOutputWriter(format string, w io.Writer) *outputWriter {
 		_ = ow.cw.Write([]string{
 			"line", "alive", "condition", "proxy", "scheme", "host", "port",
 			"latency_ms", "exit_ip", "target", "error",
+			"country", "country_code", "city", "asn", "org", "ip_type", "geo_error",
 		})
 	}
 	return ow
@@ -1415,6 +1734,10 @@ func (o *outputWriter) write(r Result) error {
 		if r.Port > 0 {
 			port = strconv.Itoa(r.Port)
 		}
+		asn := ""
+		if r.ASN > 0 {
+			asn = strconv.Itoa(r.ASN)
+		}
 		rec := []string{
 			strconv.Itoa(r.Line),
 			strconv.FormatBool(r.Alive),
@@ -1427,6 +1750,13 @@ func (o *outputWriter) write(r Result) error {
 			r.ExitIP,
 			r.Target,
 			r.Error,
+			r.Country,
+			r.CountryCode,
+			r.City,
+			asn,
+			r.Org,
+			r.IPType,
+			r.GeoError,
 		}
 		if err := o.cw.Write(rec); err != nil {
 			return err
@@ -1443,6 +1773,41 @@ func (o *outputWriter) write(r Result) error {
 			}
 			if r.ExitIP != "" {
 				if _, err := fmt.Fprintf(o.bw, " exit_ip=%s", r.ExitIP); err != nil {
+					return err
+				}
+			}
+			if r.Country != "" {
+				if _, err := fmt.Fprintf(o.bw, " country=%s", textValue(r.Country)); err != nil {
+					return err
+				}
+			}
+			if r.CountryCode != "" {
+				if _, err := fmt.Fprintf(o.bw, " country_code=%s", r.CountryCode); err != nil {
+					return err
+				}
+			}
+			if r.City != "" {
+				if _, err := fmt.Fprintf(o.bw, " city=%s", textValue(r.City)); err != nil {
+					return err
+				}
+			}
+			if r.IPType != "" {
+				if _, err := fmt.Fprintf(o.bw, " ip_type=%s", r.IPType); err != nil {
+					return err
+				}
+			}
+			if r.ASN > 0 {
+				if _, err := fmt.Fprintf(o.bw, " asn=AS%d", r.ASN); err != nil {
+					return err
+				}
+			}
+			if r.Org != "" {
+				if _, err := fmt.Fprintf(o.bw, " org=%s", textValue(r.Org)); err != nil {
+					return err
+				}
+			}
+			if r.GeoError != "" {
+				if _, err := fmt.Fprintf(o.bw, " geo_error=%q", singleLine(r.GeoError)); err != nil {
 					return err
 				}
 			}
@@ -1489,7 +1854,15 @@ func singleLine(s string) string {
 	return r.Replace(s)
 }
 
-func printSummary(w io.Writer, st *stats, prod producerSummary, elapsed time.Duration, directIPs []string, baseline, baselineHealthy, interrupted bool) {
+func textValue(s string) string {
+	s = singleLine(s)
+	if s == "" || strings.ContainsAny(s, " \t\"\\=") {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+func printSummary(w io.Writer, st *stats, prod producerSummary, elapsed time.Duration, directIPs []string, baseline, baselineHealthy, interrupted bool, geo *geoClient) {
 	label := "Summary"
 	if interrupted {
 		label = "Summary (interrupted)"
@@ -1508,6 +1881,10 @@ func printSummary(w io.Writer, st *stats, prod producerSummary, elapsed time.Dur
 			parts = append(parts, fmt.Sprintf("%s:%d", c, st.conditions[c]))
 		}
 		fmt.Fprintf(w, "Conditions: %s\n", strings.Join(parts, " "))
+	}
+	if geo != nil {
+		unique, failed, cached := geo.stats()
+		fmt.Fprintf(w, "Geo: unique=%d failed=%d cache_hits=%d\n", unique, failed, cached)
 	}
 	if !baseline {
 		fmt.Fprintln(w, "Direct egress: skipped (-baseline=false)")
