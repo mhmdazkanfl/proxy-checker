@@ -127,6 +127,15 @@ func socks5TargetAddress(ctx context.Context, p proxy, t *target) (byte, []byte,
 }
 
 func resolveIP(ctx context.Context, host string, allowV6 bool) (net.IP, *checkError) {
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return v4, nil
+		}
+		if allowV6 {
+			return ip, nil
+		}
+		return nil, cerr(cTargetError, "SOCKS4 requires an IPv4 target", true)
+	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		if c := timeoutCondition(err); c != "" {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -22,7 +23,7 @@ func TestParseProxyLine(t *testing.T) {
 			t.Errorf("%q => %q, %v; want %q", in, p.display(), err, want)
 		}
 	}
-	for _, in := range []string{"", "ftp://h:1", "h", "h:0", "http://h:1/x", "http://u:p@h:1#f", "socks5://" + strings.Repeat("u", 256) + ":p@h:1"} {
+	for _, in := range []string{"", "ftp://h:1", "h", "h:0", "http://h:1/x", "http://h:1#", "http://u:p@h:1#f", "socks5://" + strings.Repeat("u", 256) + ":p@h:1"} {
 		if _, err := parseProxyLine(in); err == nil {
 			t.Errorf("%q accepted", in)
 		}
@@ -36,8 +37,16 @@ func TestTargetsAndIP(t *testing.T) {
 		!bytes.Contains(ts[0].proxyHead, []byte("GET http://example.test/a?b=1 HTTP/1.1")) {
 		t.Fatalf("targets: %v %+v", err, ts)
 	}
-	if _, err := parseTargets("http://u:p@x"); err == nil {
-		t.Fatal("accepted credentialed target")
+	ts2, err := parseTargets("http://example.test,http://example.test?x=1")
+	if err != nil || len(ts2) != 2 ||
+		!bytes.Contains(ts2[0].proxyHead, []byte("GET http://example.test/ HTTP/1.1")) ||
+		!bytes.Contains(ts2[1].proxyHead, []byte("GET http://example.test/?x=1 HTTP/1.1")) {
+		t.Fatalf("proxy request targets: %v %+v", err, ts2)
+	}
+	for _, in := range []string{"http://u:secret@x", "http://u:secret@x:bad", "http://x/#"} {
+		if _, err := parseTargets(in); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Errorf("target %q: %v", in, err)
+		}
 	}
 	for body, want := range map[string]string{"203.0.113.1\n": "203.0.113.1", `{"ip":"203.0.113.2"}`: "203.0.113.2", `{"origin":"203.0.113.3, x"}`: "203.0.113.3", "ip=203.0.113.4\n": "203.0.113.4"} {
 		if got, ok := parseIPResponse([]byte(body)); !ok || got != want {
@@ -46,6 +55,37 @@ func TestTargetsAndIP(t *testing.T) {
 	}
 	if _, ok := parseIPResponse([]byte("0.0.0.0")); ok {
 		t.Error("accepted unspecified IP")
+	}
+}
+
+func TestGeoRateLimitBreaker(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", "70000")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	g := newGeoClient(srv.URL, time.Second, false)
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		if _, err := g.lookup(context.Background(), ip); err == nil || !strings.Contains(err.Error(), "rate limit") {
+			t.Fatalf("lookup %s: %v", ip, err)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("geo requests = %d, want 1", hits.Load())
+	}
+}
+
+func TestResolveIPLiteral(t *testing.T) {
+	if ip, ce := resolveIP(context.Background(), "127.0.0.1", false); ce != nil || ip.String() != "127.0.0.1" {
+		t.Errorf("v4 literal: %v %v", ip, ce)
+	}
+	if _, ce := resolveIP(context.Background(), "::1", false); ce == nil {
+		t.Error("accepted IPv6 literal for SOCKS4")
+	}
+	if ip, ce := resolveIP(context.Background(), "::1", true); ce != nil || ip.String() != "::1" {
+		t.Errorf("v6 literal: %v %v", ip, ce)
 	}
 }
 

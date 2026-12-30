@@ -55,12 +55,18 @@ func newGeoClient(endpoint string, timeout time.Duration, insecure bool) *geoCli
 		q.Set("fields", "success,message,country,country_code,city,connection")
 		query = q.Encode()
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
-	tr.DialContext = (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext
-	tr.MaxIdleConns, tr.MaxIdleConnsPerHost = 32, 32
-	tr.IdleConnTimeout, tr.TLSHandshakeTimeout, tr.ResponseHeaderTimeout = 30*time.Second, timeout, timeout
-	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: insecure}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		ExpectContinueTimeout: time.Second,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: insecure},
+	}
 	return &geoClient{
 		endpoint: base,
 		query:    query,
@@ -157,6 +163,9 @@ func (g *geoClient) fetch(ctx context.Context, ip string) geoResult {
 		return geoErr("geo lookup failed: " + err.Error())
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return geoResult{err: "geo API rate limit exceeded", limited: true}
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGeoBody+1))
 	if err != nil {
@@ -167,9 +176,6 @@ func (g *geoClient) fetch(ctx context.Context, ip string) geoResult {
 	}
 	if len(body) > maxGeoBody {
 		return geoErr("geo response is too large")
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return geoResult{err: "geo API rate limit exceeded", limited: true}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return geoErr(fmt.Sprintf("geo API returned %s", resp.Status))

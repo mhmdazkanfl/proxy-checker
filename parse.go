@@ -53,7 +53,7 @@ func parseProxyLine(line string) (proxy, error) {
 	if u.Path != "" && u.Path != "/" {
 		return proxy{}, errors.New("unexpected path in proxy address")
 	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
 		return proxy{}, errors.New("unexpected query or fragment in proxy address")
 	}
 	host, portText := u.Hostname(), u.Port()
@@ -100,6 +100,21 @@ func urlErrorDetail(err error) string {
 	return "malformed proxy address"
 }
 
+func redactUserinfo(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	if at := strings.LastIndexByte(rest[:end], '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	return scheme + "://" + rest
+}
+
 func parseTargets(spec string) ([]*target, error) {
 	var targets []*target
 	seen := make(map[string]struct{})
@@ -108,8 +123,9 @@ func parseTargets(spec string) ([]*target, error) {
 		if raw == "" {
 			continue
 		}
+		safe := redactUserinfo(raw)
 		fail := func(format string, a ...any) error {
-			return fmt.Errorf("%q: "+format, append([]any{raw}, a...)...)
+			return fmt.Errorf("%q: "+format, append([]any{safe}, a...)...)
 		}
 		u, err := url.Parse(raw)
 		if err != nil {
@@ -137,8 +153,12 @@ func parseTargets(spec string) ([]*target, error) {
 		if err != nil || portNum < 1 || portNum > 65535 {
 			return nil, fail("invalid port")
 		}
-		if u.Fragment != "" {
+		if u.Fragment != "" || strings.Contains(raw, "#") {
 			return nil, fail("target URL must not contain a fragment")
+		}
+		uri := u.RequestURI()
+		if uri == "" {
+			uri = "/"
 		}
 		u.Scheme = scheme
 		raw = u.String()
@@ -146,11 +166,8 @@ func parseTargets(spec string) ([]*target, error) {
 			continue
 		}
 		seen[raw] = struct{}{}
-		uri := u.RequestURI()
-		if uri == "" {
-			uri = "/"
-		}
-		head := "GET " + raw + " HTTP/1.1\r\nHost: " + u.Host +
+		proxyURL := scheme + "://" + u.Host + uri
+		head := "GET " + proxyURL + " HTTP/1.1\r\nHost: " + u.Host +
 			"\r\nUser-Agent: " + userAgent + "\r\nConnection: close\r\nAccept: */*\r\n"
 		targets = append(targets, &target{
 			raw: raw, host: host, port: port, portNum: portNum,
